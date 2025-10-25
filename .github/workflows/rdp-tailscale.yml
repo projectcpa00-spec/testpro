@@ -1,0 +1,100 @@
+name: RDP (Temporary Runner via Tailscale)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $url -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+          Remove-Item $msi -Force
+
+      - name: Join tailnet
+        shell: powershell
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" `
+            --hostname="gh-runner-$($env:GITHUB_RUN_ID)" `
+            --accept-dns=true `
+            --ssh=false
+
+          $ip = $null; $tries = 0
+          while (-not $ip -and $tries -lt 20) {
+            $ip = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-Object -First 1).Trim()
+            Start-Sleep -Seconds 3
+            $tries++
+          }
+          if (-not $ip) { throw "No Tailscale IP assigned." }
+          "TS_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure Windows for RDP (safer defaults)
+        shell: powershell
+        run: |
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Force
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1 -Force   # NLA ON
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name SecurityLayer -Value 2 -Force       # TLS
+
+          netsh advfirewall firewall delete rule name="RDP over Tailscale" | Out-Null
+          $iface = (Get-NetAdapter | Where-Object {$_.InterfaceDescription -like "*Tailscale*"} | Select-Object -First 1).Name
+          if (-not $iface) { throw "Tailscale interface not found." }
+
+          netsh advfirewall firewall add rule name="RDP over Tailscale" dir=in action=allow protocol=TCP localport=3389 `
+            remoteip=100.64.0.0/10 interfacetype=LAN,Wireless profile=any
+
+          try {
+            New-NetFirewallRule -DisplayName "RDP over Tailscale (iface)" -Direction Inbound -Action Allow `
+              -Protocol TCP -LocalPort 3389 -InterfaceAlias $iface -Profile Any -RemoteAddress 100.64.0.0/10 -ErrorAction Stop | Out-Null
+          } catch { }
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP user (non-admin) and random password
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Security
+          $chars = ([char[]](65..90) + [char[]](97..122) + [char[]](48..57) + ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126)))
+          $password = -join (1..20 | ForEach-Object { $chars | Get-Random })
+          $secure = ConvertTo-SecureString $password -AsPlainText -Force
+          if (-not (Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "rdpuser" -Password $secure -AccountNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name "rdpuser" -Password $secure
+          }
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "rdpuser" -ErrorAction SilentlyContinue
+
+          "RDP_USER=rdpuser" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RDP_PASS=$password" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Connectivity test and show details
+        shell: powershell
+        run: |
+          Write-Host "Tailscale IP: $env:TS_IP"
+          $test = Test-NetConnection -ComputerName $env:TS_IP -Port 3389
+          if (-not $test.TcpTestSucceeded) { throw "RDP port not reachable over Tailscale." }
+
+          @"
+### Temporary RDP over Tailscale
+**IP:** $env:TS_IP  
+**User:** $env:RDP_USER  
+**Pass:** $env:RDP_PASS
+
+Connect with: `mstsc /v:$env:TS_IP`
+> Note: NLA is ON. Your RDP client will prompt for credentials.
+"@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Keep session alive
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "[${env:TS_IP}] RDP available as $env:RDP_USER  - $(Get-Date)"
+            Start-Sleep -Seconds 300
+          }
