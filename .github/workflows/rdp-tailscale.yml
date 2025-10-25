@@ -39,10 +39,12 @@ jobs:
       - name: Configure Windows for RDP (safer defaults)
         shell: powershell
         run: |
+          # Enable RDP, keep NLA and TLS on
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Force
-          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1 -Force   # NLA ON
-          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name SecurityLayer -Value 2 -Force       # TLS
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1 -Force
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name SecurityLayer -Value 2 -Force
 
+          # Tight firewall: allow 3389 only from Tailscale (100.64.0.0/10)
           netsh advfirewall firewall delete rule name="RDP over Tailscale" | Out-Null
           $iface = (Get-NetAdapter | Where-Object {$_.InterfaceDescription -like "*Tailscale*"} | Select-Object -First 1).Name
           if (-not $iface) { throw "Tailscale interface not found." }
@@ -57,7 +59,7 @@ jobs:
 
           Restart-Service -Name TermService -Force
 
-      - name: Create RDP user (non-admin) and random password
+      - name: Create RDP user and random password
         shell: powershell
         run: |
           Add-Type -AssemblyName System.Security
@@ -74,22 +76,23 @@ jobs:
           "RDP_USER=rdpuser" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RDP_PASS=$password" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Connectivity test and show details
+      - name: Connectivity test
         shell: powershell
         run: |
           Write-Host "Tailscale IP: $env:TS_IP"
           $test = Test-NetConnection -ComputerName $env:TS_IP -Port 3389
           if (-not $test.TcpTestSucceeded) { throw "RDP port not reachable over Tailscale." }
 
-          @"
-### Temporary RDP over Tailscale
-**IP:** $env:TS_IP  
-**User:** $env:RDP_USER  
-**Pass:** $env:RDP_PASS
-
-Connect with: `mstsc /v:$env:TS_IP`
-> Note: NLA is ON. Your RDP client will prompt for credentials.
-"@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+      - name: Show connection details in Summary
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Temporary RDP over Tailscale"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "**IP:** $env:TS_IP  "
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "**User:** $env:RDP_USER  "
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "**Pass:** $env:RDP_PASS"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ""
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Connect with: `mstsc /v:$env:TS_IP`"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "> NLA is ON. Enter the username and password when prompted."
 
       - name: Keep session alive
         shell: powershell
